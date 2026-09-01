@@ -1,0 +1,147 @@
+# docker-compose.local.yml
+#
+# One-click local stack for the post-migration architecture:
+#   MySQL      (business data)  ->  3306
+#   Qdrant     (vector search)  ->  6333 / 6334
+#   MCPHub app (frontend + API) ->  3000
+#
+# NOTE: You must first build the mcphub image before `up`.
+#       Use ./scripts/build-image.ps1 (Windows) or ./scripts/build-image.sh,
+#       or run `docker compose -f docker-compose.local.yml build mcphub`.
+#
+# Usage:
+#   docker compose -f docker-compose.local.yml up -d
+#   docker compose -f docker-compose.local.yml logs -f mcphub
+#   docker compose -f docker-compose.local.yml down -v   # wipe volumes too
+
+name: mcphub-local
+
+services:
+  # ---- MySQL (business data) ------------------------------------------------
+  mysql:
+    image: mysql:8.0-bookworm
+    container_name: mcphub-mysql
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-authentication-plugin=mysql_native_password
+      - --innodb-buffer-pool-size=256M
+      - --max-connections=200
+    environment:
+      TZ: UTC
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_mcphub_2026}
+      MYSQL_DATABASE: mcphub
+      MYSQL_USER: mcphub
+      MYSQL_PASSWORD: ${DB_PASSWORD:-123456}
+    volumes:
+      - mcphub_mysql_data:/var/lib/mysql
+    ports:
+      - "${DB_PORT:-3306}:3306"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >
+          mysqladmin ping
+          -h 127.0.0.1
+          -u mcphub
+          --password=$$MYSQL_PASSWORD
+          --silent
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - mcphub
+
+  # ---- Qdrant (vector search) ------------------------------------------------
+  qdrant:
+    image: qdrant/qdrant:v1.12.6
+    container_name: mcphub-qdrant
+    restart: unless-stopped
+    environment:
+      TZ: UTC
+      # Optional authentication. Leave empty to disable API key auth locally.
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-}
+    volumes:
+      - mcphub_qdrant_storage:/qdrant/storage
+    ports:
+      - "${QDRANT_PORT:-6333}:6333"
+      - "6334:6334"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - |
+          if [ -n "$$QDRANT__SERVICE__API_KEY" ]; then
+            curl -fsS -H "api-key: $$QDRANT__SERVICE__API_KEY" \
+              http://127.0.0.1:6333/readyz || exit 1;
+          else
+            curl -fsS http://127.0.0.1:6333/readyz || exit 1;
+          fi
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 30s
+    networks:
+      - mcphub
+
+  # ---- MCPHub (API + Dashboard UI) ------------------------------------------
+  mcphub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+      args:
+        INSTALL_EXT: ${INSTALL_EXT:-false}
+        IMAGE_VERSION: ${IMAGE_VERSION:-local}
+    image: ${IMAGE_REPO:-mcphub}:${IMAGE_TAG:-local}
+    container_name: mcphub-app
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    environment:
+      TZ: UTC
+      PORT: 3000
+      NODE_ENV: production
+      # ---- Database ---------------------------------------------------------
+      USE_DB: "true"
+      DB_URL: >-
+        mysql://mcphub:${DB_PASSWORD:-123456}@mysql:3306/mcphub
+      # ---- Vector search (Qdrant) ------------------------------------------
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-mcphub_embeddings}
+      # ---- Smart routing embeddings ----------------------------------------
+      # If you want smart routing vectorisation out of the box, provide an
+      # OpenAI-compatible provider here:
+      # OPENAI_API_KEY: sk-xxxx
+      # SMART_ROUTING__ENABLED: "true"
+      # SMART_ROUTING__OPENAI_API_BASE_URL: https://api.openai.com/v1
+      # SMART_ROUTING__OPENAI_API_EMBEDDING_MODEL: text-embedding-3-small
+      # ---- Dashboard credentials -------------------------------------------
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
+    volumes:
+      # Optionally mount a local mcp_settings.json / servers.json for easy
+      # edits without rebuilding the image. Comment out when not needed.
+      # - ./mcp_settings.json:/app/mcp_settings.json:ro
+      # - ./servers.json:/app/servers.json:ro
+      - mcphub_app_storage:/app/data
+    ports:
+      - "${MCPHUB_PORT:-3000}:3000"
+    networks:
+      - mcphub
+    # `tini` + entrypoint already sit inside the Dockerfile.
+    stdin_open: true
+    tty: true
+
+volumes:
+  mcphub_mysql_data:
+  mcphub_qdrant_storage:
+  mcphub_app_storage:
+
+networks:
+  mcphub:
+    driver: bridge

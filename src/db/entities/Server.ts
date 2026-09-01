@@ -1,18 +1,25 @@
 import {
   Entity,
   Column,
-  PrimaryGeneratedColumn,
+  PrimaryColumn,
   CreateDateColumn,
   UpdateDateColumn,
+  BeforeInsert,
 } from 'typeorm';
+import { v4 as uuidv4 } from 'uuid';
 
 /**
  * Server configuration entity for database storage
  */
 @Entity({ name: 'servers' })
 export class Server {
-  @PrimaryGeneratedColumn('uuid')
+  @PrimaryColumn({ type: 'varchar', length: 36 })
   id: string;
+
+  @BeforeInsert()
+  generateId() {
+    if (!this.id) this.id = uuidv4();
+  }
 
   @Column({ type: 'varchar', length: 255, unique: true })
   name: string;
@@ -52,7 +59,10 @@ export class Server {
   @Column({ type: 'varchar', length: 16, default: 'private' })
   visibility: 'private' | 'group' | 'public';
 
-  @Column({ type: 'text', array: true, nullable: true })
+  // Stored as simple-json for MySQL/PolarDB-MySQL compatibility (MySQL does not
+  // support native text[] like Postgres; the JSON serialized form preserves the
+  // string[] semantics for callers).
+  @Column({ type: 'simple-json', nullable: true })
   sharedWithUsers?: string[];
 
   @Column({ type: 'boolean', default: false })

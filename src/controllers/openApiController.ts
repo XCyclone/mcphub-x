@@ -12,6 +12,7 @@ import { getGroupByIdOrName } from '../services/groupService.js';
 import { getNameSeparator } from '../config/index.js';
 import { convertParametersToTypes } from '../utils/parameterConversion.js';
 import { logger } from '../utils/logger.js';
+import { enforceAigcScope, incrementAigcCount } from '../middlewares/aigcScope.js';
 
 /**
  * Controller for OpenAPI generation endpoints
@@ -123,6 +124,9 @@ export const executeToolViaOpenAPI = async (req: Request, res: Response): Promis
     const serverName = decodeURIComponent(req.params.serverName);
     let toolName = decodeURIComponent(req.params.toolName);
 
+    // Enforce AIGC application-level scope (noop if not AIGC auth)
+    if (!enforceAigcScope(req, res, serverName, toolName)) return;
+
     // Import handleCallToolRequest function
     const { handleCallToolRequest } = await import('../services/mcpService.js');
 
@@ -163,6 +167,9 @@ export const executeToolViaOpenAPI = async (req: Request, res: Response): Promis
     };
 
     const result = await handleCallToolRequest(mockRequest, extra);
+
+    // Bump AIGC invocation counter on success
+    incrementAigcCount(req);
 
     // Return the result in OpenAPI format (matching MCP tool response structure)
     res.json(result);

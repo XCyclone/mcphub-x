@@ -4,6 +4,7 @@ import { handleCallToolRequest, getServerByName } from '../services/mcpService.j
 import { convertParametersToTypes } from '../utils/parameterConversion.js';
 import { getNameSeparator } from '../config/index.js';
 import { logger } from '../utils/logger.js';
+import { enforceAigcScope, incrementAigcCount } from '../middlewares/aigcScope.js';
 
 /**
  * Interface for tool call request
@@ -50,6 +51,9 @@ export const callTool = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
+    // Enforce AIGC application-level scope (noop if not AIGC auth)
+    if (!enforceAigcScope(req, res, server, toolName)) return;
+
     // Get the server info to access the tool's input schema
     const serverInfo = getServerByName(server);
     let inputSchema: Record<string, any> = {};
@@ -86,6 +90,9 @@ export const callTool = async (req: Request, res: Response): Promise<void> => {
     };
 
     const result = (await handleCallToolRequest(mockRequest, extra)) as ToolCallResult;
+
+    // Bump AIGC invocation counter on success
+    incrementAigcCount(req);
 
     const response: ApiResponse = {
       success: true,

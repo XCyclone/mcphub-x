@@ -1,4 +1,4 @@
-import express from 'express';
+import express, { type Request, type Response, type NextFunction } from 'express';
 import { check } from 'express-validator';
 import config from '../config/index.js';
 import {
@@ -480,8 +480,18 @@ export const initRoutes = async (app: express.Application): Promise<void> => {
   app.get(`${config.basePath}/api/openapi/stats`, getOpenAPIStats);
 
   // OpenAPI-compatible tool execution endpoints
-  app.get(`${config.basePath}/api/tools/:serverName/:toolName`, executeToolViaOpenAPI);
-  app.post(`${config.basePath}/api/tools/:serverName/:toolName`, executeToolViaOpenAPI);
+  // Note: /api/tools/call/:server is handled by callTool in the authenticated router
+  // (registered later under /api).  Exclude literal "call" via skip middleware so it
+  // falls through to the /api router without shadowing it.
+  const skipWhenCall = (req: Request, _res: Response, next: NextFunction): void => {
+    if (req.params.serverName === 'call') {
+      next('route');
+    } else {
+      next();
+    }
+  };
+  app.get(`${config.basePath}/api/tools/:serverName/:toolName`, skipWhenCall, executeToolViaOpenAPI);
+  app.post(`${config.basePath}/api/tools/:serverName/:toolName`, skipWhenCall, executeToolViaOpenAPI);
   app.get(`${config.basePath}/api/:name/tools/:serverName/:toolName`, executeToolViaOpenAPI);
   app.post(`${config.basePath}/api/:name/tools/:serverName/:toolName`, executeToolViaOpenAPI);
 

@@ -276,6 +276,14 @@ export class AppServer {
       } catch (error) {
         logger.error('[SHUTDOWN] Error closing database', safeStringify({ error }));
       }
+      // Close AIGC database connection
+      try {
+        const { closeAigcDataSource } = await import('./db/aigcConnection.js');
+        await closeAigcDataSource();
+        logger.log('[SHUTDOWN] AIGC database connection closed');
+      } catch {
+        // AIGC database may not have been initialized
+      }
     }
 
     logger.log('[SHUTDOWN] Graceful shutdown completed');

@@ -10,6 +10,7 @@ import { getBetterAuthRuntimeConfig } from '../services/betterAuthConfig.js';
 import { safeCompare } from '../utils/safeCompare.js';
 import { getBearerTokenFromHeaders } from '../utils/bearerAuth.js';
 import { logger } from '../utils/logger.js';
+import { getAigcInvokeMcpDao } from '../dao/AigcInvokeMcpDao.js';
 
 const isTestEnv =
   process.env.NODE_ENV === 'test' ||
@@ -34,41 +35,67 @@ const validateBearerAuth = async (
     return null;
   }
 
-  const bearerKeyDao = getBearerKeyDao();
-  const enabledKeys = await bearerKeyDao.findEnabled();
-
-  // If there are no enabled keys, bearer auth via static keys is disabled
-  if (enabledKeys.length === 0) {
-    return null;
-  }
-
   const token = getBearerTokenFromHeaders(req.headers, systemConfig);
   if (!token) {
     return null;
   }
 
-  const matchingKey: BearerKey | undefined = enabledKeys.find((key) =>
-    safeCompare(key.token, token),
-  );
-  if (!matchingKey) {
-    logger.warn('Bearer auth failed: token did not match any configured bearer key');
-    return null;
-  }
+  // Check existing static bearer keys first
+  const bearerKeyDao = getBearerKeyDao();
+  const enabledKeys = await bearerKeyDao.findEnabled();
 
-  // Dashboard/API bearer authentication grants access to non-MCP management routes.
-  // Scoped keys are enforced on MCP routes in sseService.ts and must not bypass
-  // dashboard API authorization.
-  if (matchingKey.kind === 'user' || matchingKey.accessType !== 'all') {
-    logger.warn(
-      `Bearer auth denied for dashboard API: key id=${matchingKey.id}, name=${matchingKey.name} is not a system-level all-access key`,
+  if (enabledKeys.length > 0) {
+    const matchingKey: BearerKey | undefined = enabledKeys.find((key) =>
+      safeCompare(key.token, token),
     );
-    return null;
+    if (matchingKey) {
+      // Dashboard/API bearer authentication grants access to non-MCP management routes.
+      // Scoped keys are enforced on MCP routes in sseService.ts and must not bypass
+      // dashboard API authorization.
+      if (matchingKey.kind === 'user' || matchingKey.accessType !== 'all') {
+        logger.warn(
+          `Bearer auth denied for dashboard API: key id=${matchingKey.id}, name=${matchingKey.name} is not a system-level all-access key`,
+        );
+        return null;
+      }
+
+      logger.log(
+        `Bearer auth succeeded with key id=${matchingKey.id}, name=${matchingKey.name}, accessType=${matchingKey.accessType}`,
+      );
+      return matchingKey;
+    }
   }
 
-  logger.log(
-    `Bearer auth succeeded with key id=${matchingKey.id}, name=${matchingKey.name}, accessType=${matchingKey.accessType}`,
-  );
-  return matchingKey;
+  // Fallback: check AIGC application-level api_key table
+  try {
+    const aigcDao = getAigcInvokeMcpDao();
+    const validation = await aigcDao.validateApiKey(token);
+    if (validation.valid && validation.record) {
+      logger.log(
+        `AIGC api_key authenticated: id=${validation.record.id}, server=${validation.record.server}, tool=${validation.record.tool || '*'}`,
+      );
+      // Return a synthetic system-level BearerKey so the existing auth flow works.
+      // The _aigcRecord property is used by toolController to enforce server/tool scope.
+      const synthKey: BearerKey = {
+        id: `aigc-${validation.record.id}`,
+        name: `aigc-${validation.record.apiKey.substring(0, 8)}`,
+        token: validation.record.apiKey,
+        enabled: true,
+        kind: 'system',
+        accessType: 'all',
+        allowedGroups: [],
+        allowedServers: [validation.record.server],
+      };
+      (synthKey as any)._aigcRecord = validation.record;
+      return synthKey;
+    }
+  } catch (err: any) {
+    // AIGC database may not be initialized; log and continue
+    logger.debug('AIGC api_key check skipped:', err.message);
+  }
+
+  logger.warn('Bearer auth failed: token did not match any configured bearer key or AIGC record');
+  return null;
 };
 
 const readonlyAllowPaths = ['/tools/'];

@@ -62,11 +62,16 @@ function startBackend(extraArgs) {
   console.log('[dev] Starting backend dev server');
   console.log('[dev] Using isolated development settings');
 
-  const pnpm = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
-  const child = spawn(pnpm, ['exec', 'tsx', 'watch', 'src/index.ts', ...extraArgs], {
+  const tsxCli = path.join(projectRoot, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+  const child = spawn(process.execPath, [tsxCli, 'watch', 'src/index.ts', ...extraArgs], {
     cwd: projectRoot,
     env: configuration.childEnvironment,
     stdio: 'inherit',
+  });
+
+  child.on('error', (err) => {
+    console.error('[dev] Failed to start backend:', err.message);
+    process.exit(1);
   });
 
   for (const signal of ['SIGINT', 'SIGTERM']) {

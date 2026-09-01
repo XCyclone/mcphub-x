@@ -1,7 +1,12 @@
 import { betterAuth, BetterAuthOptions } from 'better-auth';
 import { genericOAuth } from 'better-auth/plugins';
 import { PostgresDialect } from 'kysely';
-import { Pool } from 'pg';
+import { MysqlDialect } from 'kysely';
+import {
+  createPool as createMySqlPool,
+  type Pool as MySqlPool,
+} from 'mysql2/promise';
+import { Pool as PgPool } from 'pg';
 import defaultConfig, { loadSettings } from './config/index.js';
 import {
   resolveBetterAuthBaseUrl,
@@ -103,22 +108,125 @@ const baseURL = resolveBaseURL(
   runtimeConfig.basePath,
 );
 
+type DbKind = 'mysql' | 'postgres';
+const detectDbKind = (url: string): DbKind => {
+  const scheme = (url.split('://')[0] || '').toLowerCase();
+  if (scheme.includes('postgres')) return 'postgres';
+  return 'mysql';
+};
+
 const databaseUrl = process.env.DB_URL;
 if (!databaseUrl) {
-  throw new Error('DB_URL is required for Better Auth PostgreSQL storage.');
+  throw new Error('DB_URL is required for Better Auth storage (MySQL or PostgreSQL).');
+}
+const dbKind = detectDbKind(databaseUrl);
+
+interface DbAdapter {
+  kind: DbKind;
+  dialect: any;
+  listExistingTables(schema: string, tableNames: string[]): Promise<Set<string>>;
+  resolveCurrentSchema(): Promise<string>;
+  shutdown(): Promise<void>;
 }
 
-const pool = new Pool({
-  connectionString: databaseUrl,
-});
+const buildPostgresAdapter = (url: string): DbAdapter => {
+  const pool = new PgPool({ connectionString: url });
+  return {
+    kind: 'postgres',
+    dialect: new PostgresDialect({ pool }),
+    async resolveCurrentSchema(): Promise<string> {
+      try {
+        const result = await pool.query<{ schema: string }>('select current_schema() as schema');
+        return result.rows[0]?.schema || 'public';
+      } catch {
+        return 'public';
+      }
+    },
+    async listExistingTables(schema: string, tableNames: string[]): Promise<Set<string>> {
+      if (!tableNames.length) return new Set();
+      const result = await pool.query<{ table_name: string }>(
+        'select table_name from information_schema.tables where table_schema = $1 and table_name = any($2)',
+        [schema, tableNames],
+      );
+      return new Set(result.rows.map((row) => row.table_name));
+    },
+    async shutdown() {
+      await pool.end();
+    },
+  };
+};
 
-const database = new PostgresDialect({
-  pool,
-});
+const parseMysqlUrl = (
+  url: string,
+): { host: string; port: number; user: string; password: string; database: string } => {
+  const match =
+    /^mysql(?:2)?(?:x)?:\/\/([^:]+):([^@]+)@([^:/?#]+)(?::(\d+))?\/([^?#]+)/.exec(url) ||
+    /^([^:]+):([^@]+)@([^:/?#]+)(?::(\d+))?\/([^?#]+)/.exec(url);
+  if (!match) {
+    throw new Error(`Could not parse MySQL DB_URL for Better Auth: ${url}`);
+  }
+  const [, user, password, host, port, database] = match;
+  return {
+    host,
+    port: port ? parseInt(port, 10) : 3306,
+    user,
+    password,
+    database,
+  };
+};
+
+const buildMysqlAdapter = (url: string): DbAdapter => {
+  const parsed = parseMysqlUrl(url);
+  const pool: MySqlPool = createMySqlPool({
+    host: parsed.host,
+    port: parsed.port,
+    user: parsed.user,
+    password: parsed.password,
+    database: parsed.database,
+    waitForConnections: true,
+    connectionLimit: 10,
+    queueLimit: 0,
+  });
+  return {
+    kind: 'mysql',
+    dialect: new MysqlDialect({ pool: pool as any }),
+    async resolveCurrentSchema(): Promise<string> {
+      // MySQL doesn't use a "schema" namespace the way Postgres does — the
+      // database itself acts as the namespace, and we've already selected it
+      // via the pool connection config. We return the database name so the
+      // table-existence predicate below still operates in a deterministic
+      // namespace.
+      try {
+        const [rows]: any = await pool.query('select database() as `schema`');
+        return rows?.[0]?.schema || parsed.database;
+      } catch {
+        return parsed.database;
+      }
+    },
+    async listExistingTables(schema: string, tableNames: string[]): Promise<Set<string>> {
+      if (!tableNames.length) return new Set();
+      const placeholders = tableNames.map(() => '?').join(',');
+      const sql =
+        'select table_name from information_schema.tables where table_schema = ? and table_name in (' +
+        placeholders +
+        ')';
+      const [rows]: any = await pool.query(sql, [schema, ...tableNames]);
+      return new Set((rows || []).map((row: any) => row.table_name || row.TABLE_NAME));
+    },
+    async shutdown() {
+      await pool.end();
+    },
+  };
+};
+
+const dbAdapter: DbAdapter =
+  dbKind === 'postgres' ? buildPostgresAdapter(databaseUrl) : buildMysqlAdapter(databaseUrl);
+
+logger.log(`[better-auth] Using ${dbKind.toUpperCase()} dialect for session storage.`);
 
 const authOptions: BetterAuthOptions = {
   baseURL,
-  database,
+  database: dbAdapter.dialect,
   emailAndPassword: {
     enabled: false,
   },
@@ -159,32 +267,21 @@ const extractMigrationTableName = (entry: unknown): string | null => {
   return typeof candidate === 'string' ? candidate : null;
 };
 
-const resolveCurrentSchema = async (): Promise<string> => {
-  try {
-    const result = await pool.query<{ schema: string }>('select current_schema() as schema');
-    return result.rows[0]?.schema || 'public';
-  } catch {
-    return 'public';
-  }
-};
-
-const listExistingTables = async (schema: string, tableNames: string[]): Promise<Set<string>> => {
-  if (!tableNames.length) {
-    return new Set();
-  }
-  const result = await pool.query<{ table_name: string }>(
-    'select table_name from information_schema.tables where table_schema = $1 and table_name = any($2)',
-    [schema, tableNames],
-  );
-  return new Set(result.rows.map((row) => row.table_name));
-};
+const resolveCurrentSchema = (): Promise<string> => dbAdapter.resolveCurrentSchema();
+const listExistingTables = (schema: string, tableNames: string[]): Promise<Set<string>> =>
+  dbAdapter.listExistingTables(schema, tableNames);
 
 const isRelationAlreadyExistsError = (error: unknown): boolean => {
   if (!error || typeof error !== 'object') {
     return false;
   }
-  const message = String((error as { message?: string }).message ?? '');
-  return /relation\s+".*"\s+already\s+exists/i.test(message);
+  const err = error as { message?: string; code?: unknown };
+  const message = String(err.message ?? '');
+  if (/relation\s+".*"\s+already\s+exists/i.test(message)) return true;
+  // MySQL: ER_TABLE_EXISTS_ERROR
+  if (String(err.code || '').toUpperCase() === 'ER_TABLE_EXISTS_ERROR') return true;
+  if (/table\s+.*\s+already\s+exists/i.test(message)) return true;
+  return false;
 };
 
 export const ensureBetterAuthSchema = async (): Promise<void> => {
@@ -226,4 +323,5 @@ export const ensureBetterAuthSchema = async (): Promise<void> => {
     throw error;
   }
 };
+
 export { runtimeConfig as betterAuthRuntimeConfig };

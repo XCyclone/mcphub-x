@@ -78,7 +78,7 @@ export class OAuthTokenRepository {
   /**
    * Create a new OAuth token
    */
-  async create(token: Omit<OAuthToken, 'id' | 'createdAt' | 'updatedAt'>): Promise<OAuthToken> {
+  async create(token: Omit<OAuthToken, 'id' | 'createdAt' | 'updatedAt' | 'generateId'>): Promise<OAuthToken> {
     return this.withRetry(async () => {
       // Remove any existing tokens with the same access token or refresh token
       if (token.accessToken) {

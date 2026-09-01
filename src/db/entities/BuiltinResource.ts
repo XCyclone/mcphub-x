@@ -1,20 +1,29 @@
 import {
   Entity,
   Column,
-  PrimaryGeneratedColumn,
+  PrimaryColumn,
   CreateDateColumn,
   UpdateDateColumn,
+  BeforeInsert,
 } from 'typeorm';
+import { v4 as uuidv4 } from 'uuid';
 
 /**
  * Built-in resource entity for database storage
  */
 @Entity({ name: 'builtin_resources' })
 export class BuiltinResource {
-  @PrimaryGeneratedColumn('uuid')
+  @PrimaryColumn({ type: 'varchar', length: 36 })
   id: string;
 
-  @Column({ type: 'varchar', length: 1024, unique: true })
+  @BeforeInsert()
+  generateId() {
+    if (!this.id) this.id = uuidv4();
+  }
+
+  // Keep length at or below 768 for utf8mb4 (4 bytes/char) to fit inside the
+  // MySQL InnoDB 3072-byte max key limit used by UNIQUE indexes.
+  @Column({ type: 'varchar', length: 768, unique: true })
   uri: string;
 
   @Column({ type: 'varchar', length: 255, nullable: true })

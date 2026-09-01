@@ -1,11 +1,13 @@
 import {
   Entity,
   Column,
-  PrimaryGeneratedColumn,
+  PrimaryColumn,
   CreateDateColumn,
   UpdateDateColumn,
   Index,
+  BeforeInsert,
 } from 'typeorm';
+import { v4 as uuidv4 } from 'uuid';
 
 /**
  * OAuth Token entity for database storage
@@ -13,17 +15,20 @@ import {
  */
 @Entity({ name: 'oauth_tokens' })
 export class OAuthToken {
-  @PrimaryGeneratedColumn('uuid')
+  @PrimaryColumn({ type: 'varchar', length: 36 })
   id: string;
 
-  @Index()
+  @BeforeInsert()
+  generateId() {
+    if (!this.id) this.id = uuidv4();
+  }
+
   @Column({ name: 'access_token', type: 'varchar', length: 512, unique: true })
   accessToken: string;
 
   @Column({ name: 'access_token_expires_at', type: 'timestamp' })
   accessTokenExpiresAt: Date;
 
-  @Index()
   @Column({ name: 'refresh_token', type: 'varchar', length: 512, nullable: true, unique: true })
   refreshToken?: string;
 

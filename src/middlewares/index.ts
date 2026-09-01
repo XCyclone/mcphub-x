@@ -9,12 +9,31 @@ import { resolveJsonBodyLimit } from '../utils/bearerAuth.js';
 import { logger } from '../utils/logger.js';
 
 export const errorHandler = (
-  err: Error,
+  err: Error & { status?: number; statusCode?: number; type?: string },
   _req: Request,
   res: Response,
   _next: NextFunction,
 ): void => {
   logger.error('Unhandled error:', err);
+
+  // Client-side JSON parsing errors (bad body from curl / Windows CMD quoting)
+  // are user errors, not server errors.  Expose a short, safe message.
+  const status =
+    err.status ||
+    err.statusCode ||
+    (err.type === 'entity.parse.failed' ? 400 : 500);
+
+  if (status >= 400 && status < 500) {
+    res.status(status).json({
+      success: false,
+      message:
+        err.type === 'entity.parse.failed'
+          ? 'Invalid JSON in request body (Windows CMD users: escape inner quotes or use double-quoted JSON with ^ escaping)'
+          : err.message || 'Bad request',
+    });
+    return;
+  }
+
   res.status(500).json({
     success: false,
     message: 'Internal server error',

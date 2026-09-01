@@ -7,7 +7,7 @@
         "@amap/amap-maps-mcp-server"
       ],
       "env": {
-        "AMAP_MAPS_API_KEY": "your-api-key"
+        "AMAP_MAPS_API_KEY": "9bc2859296a8dc658df9ef0b194b8dec"
       }
     },
     "playwright": {

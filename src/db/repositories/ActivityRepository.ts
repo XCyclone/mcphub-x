@@ -16,7 +16,7 @@ export class ActivityRepository {
   /**
    * Create a new activity record
    */
-  async create(activity: Omit<Activity, 'id'>): Promise<Activity> {
+  async create(activity: Omit<Activity, 'id' | 'generateId'>): Promise<Activity> {
     const newActivity = this.repository.create(activity);
     return await this.repository.save(newActivity);
   }

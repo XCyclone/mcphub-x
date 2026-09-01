@@ -34,9 +34,22 @@
     "frontend:dev": "cd frontend && vite",
     "frontend:build": "cd frontend && vite build",
     "frontend:preview": "cd frontend && vite preview",
-    "dev": "concurrently \"pnpm backend:dev\" \"pnpm frontend:dev\"",
+    "dev": "node scripts/dev.js",
+    "dev:split": "concurrently \"pnpm backend:dev\" \"pnpm frontend:dev\"",
     "debug": "concurrently \"pnpm backend:debug\" \"pnpm frontend:dev\"",
-    "prepublishOnly": "npm run build && node scripts/verify-dist.js"
+    "prepublishOnly": "npm run build && node scripts/verify-dist.js",
+
+    "docker:build": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/build-image.ps1",
+    "docker:build:sh": "bash ./scripts/build-image.sh",
+    "docker:smoke": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/build-image.ps1 -SmokeTest",
+    "docker:push": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/build-image.ps1 -Push -PushLatest -ImageRepo samanhappy/mcphub -ImageTag dev",
+    "docker:compose:build": "docker compose -f docker-compose.local.yml build mcphub",
+    "docker:compose:up": "docker compose -f docker-compose.local.yml up -d",
+    "docker:compose:down": "docker compose -f docker-compose.local.yml down -v",
+
+    "source:pack": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/pack-source.ps1",
+    "source:pack:sh": "bash ./scripts/pack-source.sh",
+    "deploy:tar": "echo Run scripts/deploy-from-tar.sh ON THE DOCKER HOST: bash ./scripts/deploy-from-tar.sh --tag ^<ver^> --tar ./artifacts/mcphub-^<ver^>.tar"
   },
   "keywords": [
     "typescript",
@@ -83,6 +96,8 @@
     "pg": "^8.16.3",
     "pgvector": "^0.2.1",
     "postgres": "^3.4.7",
+    "mysql2": "^3.14.0",
+    "@qdrant/js-client-rest": "^1.13.0",
     "redis": "^5.12.1",
     "reflect-metadata": "^0.2.2",
     "tough-cookie": "^6.0.2",

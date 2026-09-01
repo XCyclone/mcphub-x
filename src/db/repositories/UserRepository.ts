@@ -62,7 +62,7 @@ export class UserRepository {
   /**
    * Create a new user
    */
-  async create(user: Omit<User, 'id' | 'createdAt' | 'updatedAt'>): Promise<User> {
+  async create(user: Omit<User, 'id' | 'createdAt' | 'updatedAt' | 'generateId'>): Promise<User> {
     return this.withRetry(async () => {
       const newUser = this.repository.create(user);
       return await this.repository.save(newUser);

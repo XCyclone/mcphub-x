@@ -36,7 +36,7 @@ export class GroupRepository {
   /**
    * Create a new group
    */
-  async create(group: Omit<Group, 'id' | 'createdAt' | 'updatedAt'>): Promise<Group> {
+  async create(group: Omit<Group, 'id' | 'createdAt' | 'updatedAt' | 'generateId'>): Promise<Group> {
     const newGroup = this.repository.create(group);
     return await this.repository.save(newGroup);
   }

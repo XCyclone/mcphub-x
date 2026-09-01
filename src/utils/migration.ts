@@ -1,5 +1,6 @@
 import { loadOriginalSettings } from '../config/index.js';
 import { initializeDatabase } from '../db/connection.js';
+import { initAigcDataSource, closeAigcDataSource } from '../db/aigcConnection.js';
 import { setDaoFactory } from '../dao/DaoFactory.js';
 import { DatabaseDaoFactory } from '../dao/DatabaseDaoFactory.js';
 import { UserRepository } from '../db/repositories/UserRepository.js';
@@ -309,6 +310,14 @@ export async function initializeDatabaseMode(): Promise<boolean> {
     // Initialize database connection
     await initializeDatabase();
     logger.log('Database connection established');
+
+    // Initialize AIGC application-level database (best-effort, non-blocking)
+    try {
+      await initAigcDataSource();
+      logger.log('AIGC database initialized for application-level access control');
+    } catch (err: any) {
+      logger.warn(`AIGC database initialization failed (AIGC auth will be skipped): ${err.message}`);
+    }
 
     // Switch to database factory
     setDaoFactory(DatabaseDaoFactory.getInstance());

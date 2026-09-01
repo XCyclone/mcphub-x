@@ -36,7 +36,7 @@ export class OAuthClientRepository {
   /**
    * Create a new OAuth client
    */
-  async create(client: Omit<OAuthClient, 'id' | 'createdAt' | 'updatedAt'>): Promise<OAuthClient> {
+  async create(client: Omit<OAuthClient, 'id' | 'createdAt' | 'updatedAt' | 'generateId'>): Promise<OAuthClient> {
     const newClient = this.repository.create(client);
     return await this.repository.save(newClient);
   }

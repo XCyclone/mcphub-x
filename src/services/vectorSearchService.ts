@@ -1,6 +1,13 @@
 import { getRepositoryFactory } from '../db/index.js';
 import { VectorEmbeddingRepository } from '../db/repositories/index.js';
-import { Tool } from '../types/index.js';
+import {
+  Tool,
+} from '../types/index.js';
+import qdrantService, {
+  type SearchResult as QdrantSearchResult,
+  type EmbeddingMetadata,
+  type EmbeddingKind,
+} from './qdrantService.js';
 import {
   getAppDataSource,
   isDatabaseConnected,
@@ -1006,6 +1013,182 @@ const buildToolSetHash = (tools: Tool[]): string => {
 const buildServerSearchableText = (serverName: string, description?: string | null): string =>
   [serverName, description || ''].filter(Boolean).join(' ');
 
+// ---------------------------------------------------------------------------
+// Storage layer abstraction
+// ---------------------------------------------------------------------------
+// When Qdrant is configured (SmartRoutingConfig.qdrantUrl is populated), the
+// vector storage layer routes through qdrantService. Otherwise we fall back
+// to the legacy pgvector-backed VectorEmbeddingRepository so existing users
+// who have not migrated can keep running.
+//
+// The adapter returns a small duck-typed object matching the methods that the
+// surrounding code currently calls — we intentionally do not expose the full
+// Qdrant or repository surface because adding new callsites should be a
+// conscious decision.
+
+type LegacySearchHit = {
+  similarity: number;
+  embedding: {
+    content_id: string;
+    text_content: string;
+    metadata: unknown;
+  };
+};
+
+type StorageAdaptor = {
+  backend: 'qdrant' | 'pgvector';
+  countByServerNameAndModel(serverName: string, model: string): Promise<number>;
+  getToolIdentityByServerNameAndModel(
+    serverName: string,
+    model: string,
+  ): Promise<Array<{ contentId: string; toolSetHash?: string }>>;
+  findEmbeddingStatus(
+    kind: EmbeddingKind,
+    contentId: string,
+  ): Promise<
+    null | { model?: string; text_content: string; hasEmbedding: boolean; kind?: string; content_id?: string }
+  >;
+  saveEmbedding(
+    kind: EmbeddingKind,
+    contentId: string,
+    text_content: string,
+    embedding: number[],
+    metadata: EmbeddingMetadata,
+    model: string,
+  ): Promise<void>;
+  deleteStaleToolEmbeddings(
+    serverName: string,
+    currentContentIds: string[],
+    model: string,
+  ): Promise<number>;
+  deleteByServerName(serverName: string): Promise<number>;
+  searchSimilar(
+    queryEmbedding: number[],
+    limit: number,
+    threshold: number,
+    kinds: EmbeddingKind[],
+  ): Promise<Array<LegacySearchHit>>;
+  checkAndAdjustDimensions(dimensionsNeeded: number): Promise<{ dimensionsReset: boolean; indexResult?: any }>;
+  getAllVectorizedTools(
+    zeroVec: number[],
+    serverNames?: string[],
+  ): Promise<Array<{ serverName: string; toolName: string; description: string; inputSchema: any }>>;
+};
+
+const useQdrant = async (): Promise<boolean> => {
+  try {
+    const c = await getSmartRoutingConfig();
+    return Boolean((c.qdrantUrl || process.env.QDRANT_URL || '').trim());
+  } catch {
+    return false;
+  }
+};
+
+const getStorage = async (): Promise<StorageAdaptor> => {
+  if (await useQdrant()) {
+    return buildQdrantStorage();
+  }
+  return buildPgvectorStorage();
+};
+
+const buildQdrantStorage = (): StorageAdaptor => ({
+  backend: 'qdrant',
+
+  countByServerNameAndModel: (serverName, model) =>
+    qdrantService.countByServerNameAndModel(serverName, model),
+
+  getToolIdentityByServerNameAndModel: (serverName, model) =>
+    qdrantService.getToolIdentityByServerNameAndModel(serverName, model),
+
+  findEmbeddingStatus: async (kind, serverName) => qdrantService.findEmbeddingStatus(kind, serverName),
+
+  saveEmbedding: (kind, contentId, textContent, embedding, metadata, model) =>
+    qdrantService.saveEmbedding(kind, contentId, textContent, embedding, metadata, model),
+
+  deleteStaleToolEmbeddings: (serverName, currentContentIds, model) =>
+    qdrantService.deleteStaleToolEmbeddings(serverName, currentContentIds, model),
+
+  deleteByServerName: (serverName) => qdrantService.deleteByServerName(serverName),
+
+  searchSimilar: async (vector, limit, threshold, kinds) => {
+    const res: QdrantSearchResult[] = await qdrantService.searchSimilar(vector, limit, threshold, kinds);
+    // Normalize to the same shape the legacy pgvector adapter returns so that
+    // searchToolsByVector and getAllVectorizedTools continue to work unchanged.
+    return res.map((r) => ({
+      similarity: r.similarity,
+      embedding: {
+        content_id: r.contentId,
+        text_content: r.text_content,
+        metadata: r.metadata as unknown,
+      },
+    }));
+  },
+
+  checkAndAdjustDimensions: async (dimensionsNeeded) => {
+    const reset = await qdrantService.ensureCollectionDimensions(dimensionsNeeded);
+    const indexResult = await qdrantService.createVectorIndex(dimensionsNeeded);
+    return { dimensionsReset: reset, indexResult };
+  },
+
+  getAllVectorizedTools: async (zeroVec, serverNames) => {
+    // Large limit to approximate "all" — 10k entries is well beyond the number
+    // of tools typically registered in any single MCPHub instance.
+    const all = await qdrantService.searchSimilar(zeroVec, 10000, -1, ['tool']);
+    const allowed = serverNames && serverNames.length > 0 ? new Set(serverNames) : null;
+    return all
+      .filter((r) => !allowed || allowed.has(r.metadata?.serverName || ''))
+      .map((r) => ({
+        serverName: r.metadata?.serverName || 'unknown',
+        toolName: r.metadata?.toolName || r.contentId.replace(/^[^:]+:/, ''),
+        description: r.metadata?.description || '',
+        inputSchema: r.metadata?.inputSchema || {},
+      }));
+  },
+});
+
+const buildPgvectorStorage = (): StorageAdaptor => {
+  const repo = () => getRepositoryFactory('vectorEmbeddings')() as VectorEmbeddingRepository;
+  return {
+    backend: 'pgvector',
+
+    countByServerNameAndModel: (serverName, model) =>
+      repo().countByServerNameAndModel(serverName, model),
+
+    getToolIdentityByServerNameAndModel: (serverName, model) =>
+      repo().getToolIdentityByServerNameAndModel(serverName, model),
+
+    findEmbeddingStatus: async (kind, serverName) => repo().findEmbeddingStatus(kind, serverName),
+
+    saveEmbedding: async (kind, contentId, textContent, embedding, metadata, model) => {
+      await repo().saveEmbedding(kind as any, contentId, textContent, embedding, metadata as any, model);
+    },
+
+    deleteStaleToolEmbeddings: (serverName, currentContentIds, model) =>
+      repo().deleteStaleToolEmbeddings(serverName, currentContentIds, model),
+
+    deleteByServerName: async (serverName) => {
+      const result: any = await repo().deleteByServerName(serverName);
+      if (result == null) return 0;
+      if (typeof result === 'number') return result;
+      if (typeof result.affected === 'number') return result.affected;
+      return 0;
+    },
+
+    searchSimilar: async (vector, limit, threshold, kinds) => {
+      const raw: any = await repo().searchSimilar(vector, limit, threshold, kinds as any);
+      return raw as Array<LegacySearchHit>;
+    },
+
+    checkAndAdjustDimensions: async (dimensionsNeeded) => {
+      const reset = await checkDatabaseVectorDimensions(dimensionsNeeded);
+      const indexResult = await createVectorIndex(getAppDataSource(), dimensionsNeeded);
+      return { dimensionsReset: reset, indexResult };
+    },
+
+    getAllVectorizedTools: async (_zeroVec, serverNames) => getAllVectorizedToolsLegacy(serverNames),
+  };
+};
+
 const parseEmbeddingMetadata = (metadata: unknown): Record<string, any> | null => {
   if (!metadata) {
     return null;
@@ -1080,8 +1263,12 @@ export const saveToolsAsVectorEmbeddings = async (
       return;
     }
 
-    // Ensure database is initialized before starting
-    if (!isDatabaseConnected()) {
+    const usingQdrant = await useQdrant();
+
+    // When using pgvector we need a live TypeORM connection. For Qdrant we do
+    // not — skip DB initialization so the vector layer still works on
+    // deployments that use the JSON-file-backed dao (no DB mode enabled).
+    if (!usingQdrant && !isDatabaseConnected()) {
       logger.log('Database not initialized, initializing...');
       await initializeDatabase();
     }
@@ -1102,17 +1289,10 @@ export const saveToolsAsVectorEmbeddings = async (
     const expectedToolSetHash = buildToolSetHash(tools);
 
     // ── Skip check: avoid regenerating embeddings that are already up-to-date ──
-    // Validate exact content IDs and a tool-set hash/version marker to avoid
-    // false positives when only counts match but the actual tool set changed.
-    // This is an optimization to skip the expensive embedding generation phase when
-    // nothing changed, which can save a lot of time for servers with many tools and
-    // slow embedding providers. It also prevents rewrites on every server restart.
-    if (isDatabaseConnected()) {
+    if (usingQdrant || isDatabaseConnected()) {
       try {
-        const skipCheckRepo = getRepositoryFactory(
-          'vectorEmbeddings',
-        )() as VectorEmbeddingRepository;
-        const existingCount = await skipCheckRepo.countByServerNameAndModel(
+        const storage = await getStorage();
+        const existingCount = await storage.countByServerNameAndModel(
           serverName,
           persistedEmbeddingModel,
         );
@@ -1122,7 +1302,7 @@ export const saveToolsAsVectorEmbeddings = async (
             `[Embedding] [${serverName}] Generating embeddings: existing=${existingCount}, expected=${tools.length} (model=${persistedEmbeddingModel}, hash=${expectedToolSetHash.substring(0, 12)})`,
           );
         } else {
-          const existingIdentities = await skipCheckRepo.getToolIdentityByServerNameAndModel(
+          const existingIdentities = await storage.getToolIdentityByServerNameAndModel(
             serverName,
             persistedEmbeddingModel,
           );
@@ -1136,9 +1316,7 @@ export const saveToolsAsVectorEmbeddings = async (
           const hasMatchingToolSetHash =
             existingIdentities.length > 0 &&
             existingIdentities.every((item) => item.toolSetHash === expectedToolSetHash);
-          // Use raw-SQL-backed findEmbeddingStatus to avoid TypeORM silently
-          // deserializing the pgvector column as null on a plain findOneBy() call.
-          const serverEmbStatus = await skipCheckRepo.findEmbeddingStatus('server', serverName);
+          const serverEmbStatus = await storage.findEmbeddingStatus('server', serverName);
           const hasCurrentServerEmbedding =
             serverEmbStatus?.model === persistedEmbeddingModel &&
             serverEmbStatus.text_content === serverSearchableText &&
@@ -1233,38 +1411,39 @@ export const saveToolsAsVectorEmbeddings = async (
       throw error;
     }
 
-    // ── Phase 2: Persist embeddings to DB ──────────────────────────────────────
-    // Probe the connection before writing; reconnect if it went stale during the
-    // (potentially long) embedding-generation phase above.
-    if (!isDatabaseConnected()) {
-      logger.info('Database connection lost during embedding generation, reinitializing...');
-      await initializeDatabase();
-    } else {
-      try {
-        await getAppDataSource().query('SELECT 1');
-      } catch {
-        logger.warn(
-          'DB connection stale after embedding generation for server %s — reconnecting...',
-          serverName,
-        );
-        await reconnectDatabase();
+    // ── Phase 2: Persist embeddings to storage ────────────────────────────────
+    // Probe the connection before writing when using pgvector; reconnect if the
+    // connection went stale during the embedding-generation phase above.
+    if (!usingQdrant) {
+      if (!isDatabaseConnected()) {
+        logger.info('Database connection lost during embedding generation, reinitializing...');
+        await initializeDatabase();
+      } else {
+        try {
+          await getAppDataSource().query('SELECT 1');
+        } catch {
+          logger.warn(
+            'DB connection stale after embedding generation for server %s — reconnecting...',
+            serverName,
+          );
+          await reconnectDatabase();
+        }
       }
     }
 
-    const vectorRepository = getRepositoryFactory(
-      'vectorEmbeddings',
-    )() as VectorEmbeddingRepository;
+    const storage = await getStorage();
 
-    // Check DB vector dimensions exactly once for the whole batch (all embeddings
+    // Check vector dimensions exactly once for the whole batch (all embeddings
     // produced by the same model always share the same dimension count).
     if (toolEmbeddings.length > 0 || serverEmbedding.length > 0) {
-      vectorDimensionsReset = await checkDatabaseVectorDimensions(
+      const dimResult = await storage.checkAndAdjustDimensions(
         toolEmbeddings[0]?.embedding.length ?? serverEmbedding.length,
       );
+      vectorDimensionsReset = Boolean(dimResult?.dimensionsReset);
     }
 
     for (const { tool, searchableText, embedding } of toolEmbeddings) {
-      await vectorRepository.saveEmbedding(
+      await storage.saveEmbedding(
         'tool',
         `${serverName}:${tool.name}`,
         searchableText,
@@ -1275,7 +1454,7 @@ export const saveToolsAsVectorEmbeddings = async (
           description: tool.description,
           inputSchema: tool.inputSchema,
           toolSetHash: expectedToolSetHash,
-        },
+        } as EmbeddingMetadata,
         persistedEmbeddingModel,
       );
     }
@@ -1285,7 +1464,7 @@ export const saveToolsAsVectorEmbeddings = async (
     // next restart would always fail, forcing a full re-generation every time.
     if (toolEmbeddings.length > 0) {
       const currentContentIds = toolEmbeddings.map(({ tool }) => `${serverName}:${tool.name}`);
-      const staleCount = await vectorRepository.deleteStaleToolEmbeddings(
+      const staleCount = await storage.deleteStaleToolEmbeddings(
         serverName,
         currentContentIds,
         persistedEmbeddingModel,
@@ -1295,7 +1474,7 @@ export const saveToolsAsVectorEmbeddings = async (
       }
     }
 
-    await vectorRepository.saveEmbedding(
+    await storage.saveEmbedding(
       'server',
       serverName,
       serverSearchableText,
@@ -1303,7 +1482,7 @@ export const saveToolsAsVectorEmbeddings = async (
       {
         serverName,
         description: serverDescription,
-      },
+      } as EmbeddingMetadata,
       persistedEmbeddingModel,
     );
 
@@ -1346,14 +1525,12 @@ export const searchToolsByVector = async (
   }>
 > => {
   try {
-    const vectorRepository = getRepositoryFactory(
-      'vectorEmbeddings',
-    )() as VectorEmbeddingRepository;
+    const storage = await getStorage();
     const queryEmbedding = await generateEmbedding(query);
 
     const [toolResults, rawServerResults] = await Promise.all([
-      vectorRepository.searchSimilar(queryEmbedding, limit, threshold, ['tool']),
-      vectorRepository.searchSimilar(queryEmbedding, 50, 0.1, ['server']),
+      storage.searchSimilar(queryEmbedding, limit, threshold, ['tool']),
+      storage.searchSimilar(queryEmbedding, 50, 0.1, ['server']),
     ]);
 
     const allowedServerNames = serverNames && serverNames.length > 0 ? new Set(serverNames) : null;
@@ -1454,6 +1631,31 @@ export const getAllVectorizedTools = async (
 > => {
   try {
     const config = await getOpenAIConfig();
+    const storage = await getStorage();
+    if (storage.backend === 'qdrant') {
+      const dimensionsToUse = getDimensionsForModel(config.embeddingModel);
+      const zeroVec = new Array(dimensionsToUse).fill(0);
+      return storage.getAllVectorizedTools(zeroVec, serverNames);
+    }
+    return getAllVectorizedToolsLegacy(serverNames);
+  } catch (error) {
+    logger.error('Error getting all vectorized tools', safeStringify({ error, serverNames }));
+    return [];
+  }
+};
+
+const getAllVectorizedToolsLegacy = async (
+  serverNames?: string[],
+): Promise<
+  Array<{
+    serverName: string;
+    toolName: string;
+    description: string;
+    inputSchema: any;
+  }>
+> => {
+  try {
+    const config = await getOpenAIConfig();
     const vectorRepository = getRepositoryFactory(
       'vectorEmbeddings',
     )() as VectorEmbeddingRepository;
@@ -1531,6 +1733,15 @@ export const getAllVectorizedTools = async (
           };
         }
       }
+      if (result.embedding.metadata && typeof result.embedding.metadata === 'object') {
+        const parsedMetadata = result.embedding.metadata as any;
+        return {
+          serverName: parsedMetadata.serverName || 'unknown',
+          toolName: parsedMetadata.toolName || 'unknown',
+          description: parsedMetadata.description || '',
+          inputSchema: parsedMetadata.inputSchema || {},
+        };
+      }
       return {
         serverName: 'unknown',
         toolName: 'unknown',
@@ -1539,7 +1750,7 @@ export const getAllVectorizedTools = async (
       };
     });
   } catch (error) {
-    logger.error('Error getting all vectorized tools', safeStringify({ error, serverNames }));
+    logger.error('Error getting all vectorized tools (legacy)', safeStringify({ error, serverNames }));
     return [];
   }
 };
@@ -1550,25 +1761,22 @@ export const getAllVectorizedTools = async (
  */
 export const removeServerToolEmbeddings = async (serverName: string): Promise<void> => {
   try {
+    const usingQdrant = await useQdrant();
     const smartRoutingConfig = await getSmartRoutingConfig();
-    if (!smartRoutingConfig.dbUrl && !process.env.DB_URL) {
-      logger.warn('Skipping embedding cleanup because DB URL is not configured', {
+    if (!usingQdrant && !smartRoutingConfig.dbUrl && !process.env.DB_URL) {
+      logger.warn('Skipping embedding cleanup because neither Qdrant nor DB is configured', {
         serverName,
       });
       return;
     }
 
-    // Ensure database is initialized before using repository
-    if (!isDatabaseConnected()) {
+    if (!usingQdrant && !isDatabaseConnected()) {
       logger.info('Database not initialized, initializing...');
       await initializeDatabase();
     }
 
-    const vectorRepository = getRepositoryFactory(
-      'vectorEmbeddings',
-    )() as VectorEmbeddingRepository;
-
-    const removedCount = await vectorRepository.deleteByServerName(serverName);
+    const storage = await getStorage();
+    const removedCount = await storage.deleteByServerName(serverName);
     logger.log('Removed server embeddings', safeStringify({ serverName, removedCount }));
   } catch (error) {
     logger.error('Error removing server embeddings', safeStringify({ serverName, error }));

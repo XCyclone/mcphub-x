@@ -30,9 +30,11 @@ const DEFAULT_OPTIONS: Required<Omit<RetryOptions, 'onRetry' | 'operationName'>>
 };
 
 /**
- * Known database connection error codes that should trigger a retry
+ * Known database connection error codes that should trigger a retry.
+ * Covers both Node-level TCP errors, PostgreSQL SQLSTATEs, PolarDB/MySQL
+ * numeric error codes, and the mysql2 protocol string codes.
  */
-const RETRYABLE_ERROR_CODES = new Set([
+const RETRYABLE_ERROR_CODES = new Set<string | number>([
   'ECONNRESET',
   'ECONNREFUSED',
   'ETIMEDOUT',
@@ -43,14 +45,46 @@ const RETRYABLE_ERROR_CODES = new Set([
   'EAI_AGAIN',
   'PROTOCOL_CONNECTION_LOST',
   'ER_CON_COUNT_ERROR',
-  '57P01', // PostgreSQL: admin_shutdown
-  '57P02', // PostgreSQL: crash_shutdown
-  '57P03', // PostgreSQL: cannot_connect_now
-  '08000', // PostgreSQL: connection_exception
-  '08003', // PostgreSQL: connection_does_not_exist
-  '08006', // PostgreSQL: connection_failure
-  '08001', // PostgreSQL: sqlclient_unable_to_establish_sqlconnection
-  '08004', // PostgreSQL: sqlserver_rejected_establishment_of_sqlconnection
+
+  // PostgreSQL SQLSTATEs
+  '57P01', // admin_shutdown
+  '57P02', // crash_shutdown
+  '57P03', // cannot_connect_now
+  '08000', // connection_exception
+  '08003', // connection_does_not_exist
+  '08006', // connection_failure
+  '08001', // sqlclient_unable_to_establish_sqlconnection
+  '08004', // sqlserver_rejected_establishment_of_sqlconnection
+
+  // PolarDB / MySQL error codes (numeric, usually exposed as errno or code)
+  1040, // ER_CON_COUNT_ERROR — too many connections
+  1042, // ER_BAD_HOST_ERROR — can't get hostname
+  1043, // ER_HANDSHAKE_ERROR — bad handshake
+  1047, // ER_UNKNOWN_COM_ERROR — unexpected command
+  1053, // ER_SERVER_SHUTDOWN — server shutdown in progress
+  1080, // ER_FORCING_CLOSE — forcing close thread
+  1129, // ER_HOST_IS_BLOCKED — host is blocked because of many connection errors
+  1130, // ER_HOST_NOT_PRIVILEGED
+  1152, // ER_ABORTING_CONNECTION — aborting connection
+  1153, // ER_NET_PACKET_TOO_LARGE — got packet bigger than max_allowed_packet
+  1203, // ER_TOO_MANY_USER_CONNECTIONS — user already has more than max_user_connections
+  1205, // ER_LOCK_WAIT_TIMEOUT — lock wait timeout exceeded
+  1213, // ER_LOCK_DEADLOCK — deadlock found when trying to get lock
+  1226, // ER_USER_LIMIT_REACHED — user resource limit
+  1290, // ER_OPTION_PREVENTS_STATEMENT — executing with a restricted option
+  1317, // ER_QUERY_INTERRUPTED — query execution was interrupted
+  1836, // ER_READ_ONLY_MODE — running in read-only mode
+  1927, // ER_CONNECTION_KILLED — connection was killed
+  2003, // CR_CONN_HOST_ERROR — can't connect to MySQL server
+  2006, // CR_SERVER_GONE_ERROR — MySQL server has gone away
+  2013, // CR_SERVER_LOST — lost connection to server during query
+  2012, // CR_SERVER_HANDSHAKE_ERR — error in server handshake
+  2002, // CR_CONNECTION_ERROR — can't connect through socket
+
+  // PolarDB-specific aliases / message-based codes
+  'ER_SERVER_SHUTDOWN',
+  'ER_LOCK_WAIT_TIMEOUT',
+  'ER_LOCK_DEADLOCK',
 ]);
 
 /**
@@ -88,22 +122,30 @@ export function isRetryableDbError(error: unknown): boolean {
   const err = error as Record<string, unknown>;
 
   // Check error code
-  const code = err.code as string | undefined;
-  if (code && RETRYABLE_ERROR_CODES.has(code)) {
+  const code = err.code as string | number | undefined;
+  if (code !== undefined && code !== null && RETRYABLE_ERROR_CODES.has(code)) {
     return true;
   }
 
-  // Check errno
-  const errno = err.errno as string | undefined;
-  if (errno && RETRYABLE_ERROR_CODES.has(errno)) {
+  // Check errno (MySQL error codes come through as numeric errno on mysql2).
+  const errno = err.errno as string | number | undefined;
+  if (errno !== undefined && errno !== null && RETRYABLE_ERROR_CODES.has(errno)) {
     return true;
   }
 
   // Check driver error (nested error from TypeORM)
   const driverError = err.driverError as Record<string, unknown> | undefined;
   if (driverError) {
-    const driverCode = driverError.code as string | undefined;
-    if (driverCode && RETRYABLE_ERROR_CODES.has(driverCode)) {
+    const driverCode = driverError.code as string | number | undefined;
+    if (driverCode !== undefined && driverCode !== null && RETRYABLE_ERROR_CODES.has(driverCode)) {
+      return true;
+    }
+    const driverErrno = driverError.errno as string | number | undefined;
+    if (
+      driverErrno !== undefined &&
+      driverErrno !== null &&
+      RETRYABLE_ERROR_CODES.has(driverErrno)
+    ) {
       return true;
     }
   }

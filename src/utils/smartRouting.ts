@@ -52,6 +52,14 @@ export interface SmartRoutingConfig {
    * Useful for local inference servers with a batch_size lower than the model's official limit.
    */
   embeddingMaxTokens?: number;
+  /**
+   * Qdrant vector database base URL. When undefined the legacy pgvector path is used.
+   */
+  qdrantUrl?: string;
+  /** Optional Qdrant API key / bearer token. */
+  qdrantApiKey?: string;
+  /** Qdrant collection name for tool/server embeddings (default: mcphub_embeddings). */
+  qdrantCollection?: string;
 }
 
 /**
@@ -211,6 +219,26 @@ export async function getSmartRoutingConfig(): Promise<SmartRoutingConfig> {
         const parsed = parseInt(String(value), 10);
         return Number.isNaN(parsed) || parsed <= 0 ? undefined : parsed;
       },
+    ),
+
+    // Qdrant vector database configuration
+    qdrantUrl: getConfigValue(
+      [process.env.QDRANT_URL],
+      smartRoutingSettings.qdrantUrl,
+      '',
+      expandEnvVars,
+    ),
+    qdrantApiKey: getConfigValue(
+      [process.env.QDRANT_API_KEY],
+      smartRoutingSettings.qdrantApiKey,
+      '',
+      expandEnvVars,
+    ),
+    qdrantCollection: getConfigValue(
+      [process.env.QDRANT_COLLECTION],
+      smartRoutingSettings.qdrantCollection,
+      'mcphub_embeddings',
+      (value: any) => String(value || 'mcphub_embeddings').trim() || 'mcphub_embeddings',
     ),
   };
 }

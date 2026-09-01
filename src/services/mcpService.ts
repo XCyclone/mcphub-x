@@ -3232,9 +3232,13 @@ export const handleCallToolRequest = async (request: any, extra: any) => {
       // Record activity timestamp for on-demand servers
       targetServerInfo.lastUsedAt = Date.now();
 
-      // Check if the tool exists on the server
+      // Check if the tool exists on the server.
+      // When the caller pinned a specific target via extra.server (e.g. the
+      // REST /api/tools/call/:server endpoint) the tool name is typically the
+      // unprefixed form, so allow the raw name in addition to the prefixed one.
+      const allowRawTool = singleServerAppsRoute || !!(extra && typeof extra.server === 'string' && extra.server);
       const tool =
-        targetTool ?? findToolOnServer(targetServerInfo, targetToolName, singleServerAppsRoute);
+        targetTool ?? findToolOnServer(targetServerInfo, targetToolName, allowRawTool);
       if (!tool) {
         throw new Error(`Tool '${toolName}' not found on server '${targetServerInfo.name}'`);
       }
@@ -3421,13 +3425,32 @@ export const handleCallToolRequest = async (request: any, extra: any) => {
       !singleServerAppsRoute && lookupGroup
         ? await resolveToolInGroup(lookupGroup, request.params.name, false)
         : undefined;
-    const serverInfo = singleServerAppsRoute
-      ? appsRouteContext.serverInfo
-      : (groupTool?.serverInfo ?? (lookupGroup ? undefined : getServerByTool(request.params.name)));
-    const routeToolName = groupTool?.toolName ?? request.params.name;
-    const tool =
-      groupTool?.tool ??
-      (serverInfo ? findToolOnServer(serverInfo, routeToolName, singleServerAppsRoute) : undefined);
+
+    // When a direct server hint is available (e.g. OpenAPI controller sets
+    // extra.server from the /api/tools/:serverName/:toolName URL segment),
+    // prefer resolving the tool explicitly against that server before trying
+    // global `server-tool` qualified-name lookup via getServerByTool().
+    let serverInfo: ServerInfo | undefined;
+    let routeToolName = request.params.name;
+    let tool: Tool | undefined;
+    if (!singleServerAppsRoute && !groupTool && extra && typeof extra.server === 'string' && extra.server) {
+      serverInfo = getVisibleServerByName(extra.server);
+      if (serverInfo) {
+        routeToolName = request.params.name;
+        // Allow both prefixed (server-tool) and raw forms — OpenAPI and
+        // callTool controllers typically pass the unprefixed tool name.
+        tool = findToolOnServer(serverInfo, routeToolName, true);
+      }
+    }
+    if (!serverInfo || !tool) {
+      serverInfo = singleServerAppsRoute
+        ? appsRouteContext.serverInfo
+        : (groupTool?.serverInfo ?? (lookupGroup ? undefined : getServerByTool(request.params.name)));
+      routeToolName = groupTool?.toolName ?? request.params.name;
+      tool =
+        groupTool?.tool ??
+        (serverInfo ? findToolOnServer(serverInfo, routeToolName, singleServerAppsRoute) : undefined);
+    }
     if (!serverInfo || !tool) {
       throw new Error(`Server not found: ${request.params.name}`);
     }

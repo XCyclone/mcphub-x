@@ -1,12 +1,10 @@
 import 'reflect-metadata'; // Ensure reflect-metadata is imported here too
 import { DataSource, DataSourceOptions } from 'typeorm';
 import entities from './entities/index.js';
-import { registerPostgresVectorType } from './types/postgresVectorType.js';
-import { VectorEmbeddingSubscriber } from './subscribers/VectorEmbeddingSubscriber.js';
 import { getSmartRoutingConfig } from '../utils/smartRouting.js';
-import { createVectorIndex } from '../services/vectorSearchService.js';
 import { isRetryableDbError } from '../utils/dbRetry.js';
 import { logger } from '../utils/logger.js';
+import { v4 as uuidv4 } from 'uuid';
 
 // Connection pool and retry configuration
 const CONNECTION_CONFIG = {
@@ -31,22 +29,47 @@ let lastHealthCheckError: Error | null = null;
 let reconnectionInProgress = false;
 let reconnectionPromise: Promise<DataSource> | null = null;
 
-// Helper function to create required PostgreSQL extensions
-const createRequiredExtensions = async (dataSource: DataSource): Promise<void> => {
-  try {
-    await dataSource.query('CREATE EXTENSION IF NOT EXISTS "uuid-ossp";');
-    logger.log('UUID extension created or already exists.');
-  } catch (err: any) {
-    logger.warn('Failed to create uuid-ossp extension:', err.message);
-    logger.warn('UUID generation functionality may not be available.');
-  }
+// Detect database driver from DB_URL. Defaults to 'mysql' when scheme matches
+// mysql:/ mysql2:/ mariadb:; otherwise falls back to the user-supplied url.
+function detectDbType(url: string): 'mysql' | 'postgres' {
+  if (!url) return 'mysql';
+  const scheme = url.split('://')[0] || '';
+  if (scheme.includes('postgres')) return 'postgres';
+  return 'mysql';
+}
 
+/**
+ * Pre-processing helper: ensure the target MySQL database exists.
+ * PolarDB / MySQL does not auto-create a database like some Postgres providers do,
+ * so we connect without specifying the catalog and issue CREATE DATABASE IF NOT
+ * EXISTS before TypeORM attempts to initialize against a database that does not
+ * exist yet.
+ */
+const ensureMysqlDatabaseExists = async (url: string): Promise<void> => {
   try {
-    await dataSource.query('CREATE EXTENSION IF NOT EXISTS vector;');
-    logger.log('Vector extension created or already exists.');
+    // mysql://user:pass@host:port/dbname
+    const match =
+      /^mysql(?:2)?(?:x)?:\/\/([^:]+):([^@]+)@([^:/?#]+)(?::(\d+))?\/([^?#]+)/.exec(url) ||
+      /^([^:]+):([^@]+)@([^:/?#]+)(?::(\d+))?\/([^?#]+)/.exec(url);
+    if (!match) {
+      logger.warn('Could not parse DB_URL for pre-flight database creation; continuing.');
+      return;
+    }
+    const [, user, password, host, port, database] = match;
+    // Import lazily so `mysql2` is only required when the driver is actually MySQL.
+    const mysql = await import('mysql2/promise');
+    const conn = await mysql.createConnection({
+      host,
+      port: port ? parseInt(port, 10) : 3306,
+      user,
+      password,
+    });
+    const escaped = await conn.escapeId(database);
+    await conn.execute(`CREATE DATABASE IF NOT EXISTS ${escaped} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
+    await conn.end();
+    logger.log(`Ensured MySQL database exists: ${database}`);
   } catch (err: any) {
-    logger.warn('Failed to create vector extension:', err.message);
-    logger.warn('Vector functionality may not be available.');
+    logger.warn('Failed to pre-create MySQL database (will let TypeORM try next):', err.message);
   }
 };
 
@@ -55,54 +78,57 @@ const getDatabaseUrl = async (): Promise<string> => {
   return (await getSmartRoutingConfig()).dbUrl;
 };
 
-const ensureEmbeddingColumnIsVector = async (dataSource: DataSource): Promise<void> => {
-  const columnType = await dataSource.query(`
-    SELECT data_type, udt_name
-    FROM information_schema.columns
-    WHERE table_schema = 'public' AND table_name = 'vector_embeddings'
-    AND column_name = 'embedding';
-  `);
-
-  if (columnType.length === 0) {
-    await dataSource.query(`
-      ALTER TABLE vector_embeddings
-      ADD COLUMN embedding vector;
-    `);
-    logger.log('Created missing embedding column with vector type.');
-    return;
-  }
-
-  const isVectorType = columnType[0].udt_name === 'vector' || columnType[0].data_type === 'vector';
-  if (isVectorType) {
-    return;
-  }
-
-  await dataSource.query(`
-    ALTER TABLE vector_embeddings
-    ALTER COLUMN embedding TYPE vector USING embedding::vector;
-  `);
-  logger.log('Vector embedding column type updated successfully.');
-};
-
-// Default database configuration with connection pooling
+/**
+ * Resolve a TypeORM-compatible DataSourceOptions that targets either MySQL
+ * (default when Qdrant is configured / PolarDB) or the legacy Postgres path.
+ * UUIDs are generated in-application — this keeps behavior consistent across
+ * Postgres, MySQL, and environments where `uuid-ossp`/server-side generation
+ * is unavailable.
+ */
 const getDefaultConfig = async (): Promise<DataSourceOptions> => {
+  const url = await getDatabaseUrl();
+  const dbType = detectDbType(url);
+
+  if (dbType === 'postgres') {
+    return {
+      type: 'postgres',
+      url,
+      synchronize: true,
+      entities: entities,
+      subscribers: [],
+      extra: {
+        max: CONNECTION_CONFIG.poolSize,
+        idleTimeoutMillis: CONNECTION_CONFIG.poolIdleTimeout,
+        connectionTimeoutMillis: CONNECTION_CONFIG.connectionTimeout,
+        keepAlive: true,
+        keepAliveInitialDelayMillis: 10000,
+      },
+    };
+  }
+
+  // MySQL (PolarDB-MySQL compatible). Pre-create the schema before we ask
+  // TypeORM to connect with `database` in the URL — otherwise the first
+  // connection throws "Unknown database" on fresh installs.
+  await ensureMysqlDatabaseExists(url);
+
   return {
-    type: 'postgres',
-    url: await getDatabaseUrl(),
+    type: 'mysql',
+    url,
+    charset: 'utf8mb4_unicode_ci',
     synchronize: true,
     entities: entities,
-    subscribers: [VectorEmbeddingSubscriber],
-    // Connection pool configuration for better resilience
+    subscribers: [],
+    supportBigNumbers: true,
+    bigNumberStrings: false,
+    dateStrings: false,
+    connectorPackage: 'mysql2',
+    // MySQL-compatible connection pool options
     extra: {
-      // Maximum number of clients in the pool
-      max: CONNECTION_CONFIG.poolSize,
-      // Close idle connections after this many milliseconds
-      idleTimeoutMillis: CONNECTION_CONFIG.poolIdleTimeout,
-      // Connection timeout
-      connectionTimeoutMillis: CONNECTION_CONFIG.connectionTimeout,
-      // Keep-alive settings to detect dead connections faster
-      keepAlive: true,
-      keepAliveInitialDelayMillis: 10000,
+      connectionLimit: CONNECTION_CONFIG.poolSize,
+      idleTimeout: CONNECTION_CONFIG.poolIdleTimeout,
+      connectTimeout: CONNECTION_CONFIG.connectionTimeout,
+      keepAliveInitialDelay: 10000,
+      enableKeepAlive: true,
     },
   };
 };
@@ -117,18 +143,15 @@ let initializationPromise: Promise<DataSource> | null = null;
 export const updateDataSourceConfig = async (): Promise<DataSource> => {
   const newConfig = await getDefaultConfig();
 
-  // If the configuration has changed, we need to create a new DataSource
   if (appDataSource) {
     const currentUrl = (appDataSource.options as any).url;
     const newUrl = (newConfig as any).url;
     if (currentUrl !== newUrl) {
       logger.log('Database URL configuration changed, updating DataSource...');
       appDataSource = new DataSource(newConfig);
-      // Reset initialization promise when configuration changes
       initializationPromise = null;
     }
   } else {
-    // First time initialization
     appDataSource = new DataSource(newConfig);
   }
 
@@ -155,239 +178,83 @@ export const reconnectDatabase = async (): Promise<DataSource> => {
 
 // Initialize database connection with concurrency control
 export const initializeDatabase = async (): Promise<DataSource> => {
-  // If initialization is already in progress, wait for it to complete
   if (initializationPromise) {
     logger.log('Database initialization already in progress, waiting for completion...');
     return initializationPromise;
   }
 
-  // If already initialized, return the existing instance
   if (appDataSource && appDataSource.isInitialized) {
     logger.log('Database already initialized, returning existing instance');
     return Promise.resolve(appDataSource);
   }
 
-  // Create a new initialization promise
   initializationPromise = performDatabaseInitialization();
 
   try {
     const result = await initializationPromise;
     logger.log('Database initialization completed successfully');
-
-    // Start health check after successful initialization
     isHealthy = true;
     startHealthCheck();
-
     return result;
   } catch (error) {
-    // Reset the promise on error so initialization can be retried
     initializationPromise = null;
     logger.error('Database initialization failed:', error);
     throw error;
   }
 };
 
+/**
+ * Before running synchronize on MySQL, make sure the `uuid`-based primary keys
+ * have a valid client-side default. TypeORM's PrimaryColumn without a default
+ * will not auto-populate, so we install a lightweight BeforeInsert hook.
+ *
+ * This uses the registered subscribers list, so it's a single place to add it.
+ */
+const attachUuidHooks = (ds: DataSource): void => {
+  for (const entityMeta of ds.entityMetadatas) {
+    const primaryUuidColumns = entityMeta.primaryColumns.filter(
+      (col) => col.propertyName === 'id' && col.type === 'varchar',
+    );
+    if (primaryUuidColumns.length === 0) continue;
+    ds.subscribers.push({
+      listenTo() {
+        return entityMeta.target;
+      },
+      beforeInsert(event: any) {
+        for (const col of primaryUuidColumns) {
+          if (!event.entity || event.entity[col.propertyName]) continue;
+          event.entity[col.propertyName] = uuidv4();
+        }
+      },
+    } as any);
+  }
+};
+
 // Internal function to perform the actual database initialization
 const performDatabaseInitialization = async (): Promise<DataSource> => {
   try {
-    // Update configuration before initializing
     appDataSource = await updateDataSourceConfig();
 
     if (!appDataSource.isInitialized) {
       logger.log('Initializing database connection...');
-      // Register the vector type with TypeORM
       await appDataSource.initialize();
-      registerPostgresVectorType(appDataSource);
 
-      // Create required PostgreSQL extensions
-      await createRequiredExtensions(appDataSource);
+      // Install UUID defaults for the MySQL driver
+      if (appDataSource.driver.options.type === 'mysql' ||
+          appDataSource.driver.options.type === 'mariadb') {
+        attachUuidHooks(appDataSource);
+      }
 
-      // Set up vector column and index with a more direct approach
-      try {
-        // Check if table exists first
-        const tableExists = await appDataSource.query(`
-          SELECT EXISTS (
-            SELECT FROM information_schema.tables 
-            WHERE table_schema = 'public'
-            AND table_name = 'vector_embeddings'
-          );
-        `);
-
-        // ⚠️  synchronize: false is set on this entity. TypeORM will NOT auto-apply
-        // future schema changes. Any new columns / type changes MUST be added:
-        //   1. In the CREATE TABLE statement below (for new installs)
-        //   2. As ALTER TABLE ADD COLUMN IF NOT EXISTS checks (for existing installs)
-        // Consider adding TypeORM migrations for this table.
-        let justCreated = false;
-        if (!tableExists[0].exists) {
-          // vector_embeddings has synchronize:false on the entity (prevents the
-          // TypeORM DROP+ADD cycle that nulls stored embeddings on every startup).
-          // Create the table manually so new installations work correctly.
-          logger.log('Creating vector_embeddings table...');
-          await appDataSource.query(`
-            CREATE TABLE IF NOT EXISTS vector_embeddings (
-              id           uuid                        NOT NULL DEFAULT uuid_generate_v4() PRIMARY KEY,
-              content_type character varying           NOT NULL,
-              content_id   character varying           NOT NULL,
-              text_content text                        NOT NULL,
-              metadata     text                        NOT NULL,
-              dimensions   integer                     NOT NULL,
-              model        character varying           NOT NULL,
-              created_at   timestamp without time zone NOT NULL DEFAULT now(),
-              updated_at   timestamp without time zone NOT NULL DEFAULT now(),
-              embedding    vector
-            );
-          `);
-          justCreated = true;
-        }
-
-        // Ensure the unique index exists (needed for atomic ON CONFLICT upserts).
-        // Deduplicate first — duplicate rows cause CREATE UNIQUE INDEX to fail,
-        // which would silently leave saveEmbedding() broken on affected installs.
+      if (appDataSource.driver.options.type === 'postgres') {
         try {
-          await appDataSource.query(`
-            DELETE FROM vector_embeddings
-            WHERE id NOT IN (
-              SELECT DISTINCT ON (content_type, content_id) id
-              FROM vector_embeddings
-              ORDER BY content_type, content_id, updated_at DESC NULLS LAST
-            );
-          `);
-          await appDataSource.query(`
-            CREATE UNIQUE INDEX IF NOT EXISTS uq_vector_embeddings_content
-            ON vector_embeddings (content_type, content_id);
-          `);
-        } catch (idxError: any) {
-          logger.warn('Could not create unique index on vector_embeddings:', idxError.message);
+          await appDataSource.query('CREATE EXTENSION IF NOT EXISTS "uuid-ossp";');
+          logger.log('UUID extension created or already exists.');
+        } catch (err: any) {
+          logger.warn('Failed to create uuid-ossp extension:', err.message);
         }
-
-        if (tableExists[0].exists || justCreated) {
-          // Add pgvector support via raw SQL commands
-          logger.log('Configuring vector support for embeddings table...');
-
-          // Step 1: Drop any existing index on the column
-          try {
-            await appDataSource.query(`DROP INDEX IF EXISTS idx_vector_embeddings_embedding;`);
-          } catch (dropError: any) {
-            logger.warn('Note: Could not drop existing index:', dropError.message);
-          }
-
-          // Step 2: Ensure embedding column exists and uses vector type
-          try {
-            await ensureEmbeddingColumnIsVector(appDataSource);
-          } catch (alterError: any) {
-            logger.warn('Could not alter embedding column type:', alterError.message);
-            logger.warn('Will try to recreate the table later.');
-          }
-
-          // Step 3: Try to create appropriate indices
-          try {
-            // First, let's check if there are any records to determine the dimensions
-            const records = await appDataSource.query(`
-              SELECT dimensions FROM vector_embeddings LIMIT 1;
-            `);
-
-            let dimensions = 1536; // Default to common OpenAI embedding size
-            if (records && records.length > 0 && records[0].dimensions) {
-              dimensions = records[0].dimensions;
-              logger.log(`Found vector dimension from existing data: ${dimensions}`);
-            } else {
-              logger.log(`Using default vector dimension: ${dimensions} (no existing data found)`);
-            }
-
-            // Set the vector dimensions explicitly only if table has data
-            if (records && records.length > 0) {
-              await appDataSource.query(`
-                ALTER TABLE vector_embeddings 
-                ALTER COLUMN embedding TYPE vector(${dimensions});
-              `);
-
-              // Create appropriate vector index using the helper function
-              const result = await createVectorIndex(appDataSource, dimensions);
-              if (!result.success) {
-                logger.log('Continuing without optimized vector index...');
-              }
-            } else {
-              logger.log(
-                'No existing vector data found, skipping index creation - will be handled by vector service.',
-              );
-            }
-          } catch (indexError: any) {
-            logger.warn('Vector index creation failed:', indexError.message);
-            logger.warn('Vector search will work but may be slower without an optimized index.');
-          }
-        }
-      } catch (error: any) {
-        logger.warn('Could not set up vector column/index:', error.message);
-        logger.warn('Will attempt again after schema synchronization.');
       }
 
       logger.log('Database connection established successfully.');
-
-      // Run one final setup check after schema synchronization is done
-      const config = await getDefaultConfig();
-      if (config.synchronize) {
-        try {
-          logger.log('Running final vector configuration check...');
-
-          // Try setup again with the same code from above
-          const tableExists = await appDataSource.query(`
-              SELECT EXISTS (
-                SELECT FROM information_schema.tables 
-                WHERE table_schema = 'public'
-                AND table_name = 'vector_embeddings'
-              );
-            `);
-
-          if (tableExists[0].exists) {
-            logger.log('Vector embeddings table found, checking configuration...');
-
-            try {
-              await ensureEmbeddingColumnIsVector(appDataSource);
-            } catch (alterError: any) {
-              logger.warn(
-                'Could not ensure embedding column type in final check:',
-                alterError.message,
-              );
-            }
-
-            // Get the dimension size first
-            try {
-              // Try to get dimensions from an existing record
-              const records = await appDataSource.query(`
-                  SELECT dimensions FROM vector_embeddings LIMIT 1;
-                `);
-
-              // Only proceed if we have existing data, otherwise let vector service handle it
-              if (records && records.length > 0 && records[0].dimensions) {
-                const dimensions = records[0].dimensions;
-                logger.log(`Found vector dimension from database: ${dimensions}`);
-
-                // Ensure column type is vector with explicit dimensions
-                await appDataSource.query(`
-                    ALTER TABLE vector_embeddings 
-                    ALTER COLUMN embedding TYPE vector(${dimensions});
-                  `);
-                logger.log('Vector embedding column type updated in final check.');
-
-                // Create appropriate vector index using the helper function
-                const result = await createVectorIndex(appDataSource, dimensions);
-                if (!result.success) {
-                  logger.log('Continuing without optimized vector index...');
-                }
-              } else {
-                logger.log(
-                  'No existing vector data found, vector dimensions will be configured by vector service.',
-                );
-              }
-            } catch (setupError: any) {
-              logger.warn('Vector setup in final check failed:', setupError.message);
-            }
-          }
-        } catch (error: any) {
-          logger.warn('Post-initialization vector setup failed:', error.message);
-        }
-      }
     }
     return appDataSource;
   } catch (error) {
@@ -428,7 +295,6 @@ export const checkDatabaseHealth = async (): Promise<boolean> => {
     isHealthy = false;
     lastHealthCheckError = new Error('Database not initialized');
     logger.log('[DB Health] DataSource is disconnected, attempting reconnection...');
-
     try {
       await attemptReconnection();
       return true;
@@ -440,8 +306,9 @@ export const checkDatabaseHealth = async (): Promise<boolean> => {
   }
 
   try {
-    // Simple query to check connection
-    await appDataSource.query('SELECT 1');
+    const checkSql =
+      appDataSource.driver.options.type === 'postgres' ? 'SELECT 1' : 'SELECT 1 as x';
+    await appDataSource.query(checkSql);
     isHealthy = true;
     lastHealthCheckError = null;
     return true;
@@ -450,7 +317,6 @@ export const checkDatabaseHealth = async (): Promise<boolean> => {
     lastHealthCheckError = error instanceof Error ? error : new Error(String(error));
     logger.warn('[DB Health] Health check failed:', lastHealthCheckError.message);
 
-    // If it's a retryable error, attempt reconnection
     if (isRetryableDbError(error)) {
       logger.log('[DB Health] Detected connection issue, attempting reconnection...');
       try {
@@ -481,7 +347,6 @@ export const startHealthCheck = (): void => {
     await checkDatabaseHealth();
   }, CONNECTION_CONFIG.healthCheckIntervalMs);
 
-  // Unref the interval so it doesn't prevent process exit
   healthCheckInterval.unref();
 };
 
@@ -518,9 +383,6 @@ const attemptReconnection = (): Promise<DataSource> => {
           await dataSource.destroy();
         } catch (closeError: any) {
           logger.warn('[DB Reconnect] Error closing connection:', closeError.message);
-          // TypeORM only clears this flag after driver.disconnect() succeeds.
-          // If the driver pool is already gone, destroy() throws first and leaves
-          // the DataSource incorrectly marked as initialized.
           Object.assign(dataSource, { isInitialized: false });
         }
       }
@@ -533,7 +395,12 @@ const attemptReconnection = (): Promise<DataSource> => {
           );
 
           await dataSource.initialize();
-          registerPostgresVectorType(dataSource);
+          if (
+            dataSource.driver.options.type === 'mysql' ||
+            dataSource.driver.options.type === 'mariadb'
+          ) {
+            attachUuidHooks(dataSource);
+          }
           appDataSource = dataSource;
 
           logger.log('[DB Reconnect] Successfully reconnected to database');
@@ -576,9 +443,6 @@ const attemptReconnection = (): Promise<DataSource> => {
     }
   })();
 
-  // Reuse the existing DataSource options. Resolving the URL through the
-  // database-backed system config is impossible while that database is down.
-  // Initialization callers must wait for the same reconnection attempt.
   reconnectionPromise = promise;
   initializationPromise = promise;
 
@@ -587,7 +451,6 @@ const attemptReconnection = (): Promise<DataSource> => {
 
 // Close database connection
 export const closeDatabase = async (): Promise<void> => {
-  // Stop health checks first
   stopHealthCheck();
 
   if (appDataSource && appDataSource.isInitialized) {

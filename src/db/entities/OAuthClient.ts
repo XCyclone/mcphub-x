@@ -1,10 +1,12 @@
 import {
   Entity,
   Column,
-  PrimaryGeneratedColumn,
+  PrimaryColumn,
   CreateDateColumn,
   UpdateDateColumn,
+  BeforeInsert,
 } from 'typeorm';
+import { v4 as uuidv4 } from 'uuid';
 
 /**
  * OAuth Client entity for database storage
@@ -12,8 +14,13 @@ import {
  */
 @Entity({ name: 'oauth_clients' })
 export class OAuthClient {
-  @PrimaryGeneratedColumn('uuid')
+  @PrimaryColumn({ type: 'varchar', length: 36 })
   id: string;
+
+  @BeforeInsert()
+  generateId() {
+    if (!this.id) this.id = uuidv4();
+  }
 
   @Column({ name: 'client_id', type: 'varchar', length: 255, unique: true })
   clientId: string;

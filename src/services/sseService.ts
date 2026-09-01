@@ -27,6 +27,7 @@ import {
 import type { HostedAuthContext } from './hostedAuthService.js';
 import { isHostedModeEnabled } from './hostedMode.js';
 import { logger } from '../utils/logger.js';
+import { getAigcInvokeMcpDao } from '../dao/AigcInvokeMcpDao.js';
 
 export interface SessionContext {
   transport: Transport;
@@ -303,6 +304,49 @@ const resolveUserLevelKeyUser = async (req: Request, key: BearerKey): Promise<Be
   return { valid: true, user, keyId: key.id, keyName: key.name, kind: 'user' };
 };
 
+/**
+ * AIGC application-level api_key fallback.
+ * Checks the aigc_invoke_mcp table for a valid record and enforces server scope.
+ */
+const checkAigcFallback = async (req: Request, token: string): Promise<BearerAuthResult> => {
+  try {
+    const aigcDao = getAigcInvokeMcpDao();
+    const validation = await aigcDao.validateApiKey(token);
+    if (!validation.valid || !validation.record) {
+      return { valid: false, reason: 'invalid' };
+    }
+
+    // Build a synthetic BearerKey and reuse the existing scope checker
+    const synthKey: BearerKey = {
+      id: `aigc-${validation.record.id}`,
+      name: `aigc-${validation.record.apiKey.substring(0, 8)}`,
+      token: validation.record.apiKey,
+      enabled: true,
+      kind: 'system',
+      accessType: 'servers',
+      allowedGroups: [],
+      allowedServers: [validation.record.server],
+    };
+    (synthKey as any)._aigcRecord = validation.record;
+
+    const allowed = await isBearerKeyAllowedForRequest(req, synthKey);
+    if (!allowed) {
+      logger.warn(
+        `AIGC api_key scope denied: server=${validation.record.server}, tool=${validation.record.tool || '*'}`,
+      );
+      return { valid: false, reason: 'forbidden' };
+    }
+
+    logger.log(
+      `AIGC api_key authenticated for MCP route: server=${validation.record.server}, tool=${validation.record.tool || '*'}`,
+    );
+    return { valid: true, keyId: synthKey.id, keyName: synthKey.name, kind: 'system' };
+  } catch (err: any) {
+    logger.debug('AIGC MCP fallback check skipped:', err.message);
+    return { valid: false, reason: 'invalid' };
+  }
+};
+
 const validateBearerAuth = async (req: Request): Promise<BearerAuthResult> => {
   const systemConfigDao = getSystemConfigDao();
   const systemConfig = await systemConfigDao.get();
@@ -415,6 +459,10 @@ const validateBearerAuth = async (req: Request): Promise<BearerAuthResult> => {
     logger.warn(
       'Bearer authentication failed: no configured keys and token is not a valid OAuth token',
     );
+    // AIGC fallback: check application-level api_key table
+    const aigcResult = await checkAigcFallback(req, token);
+    if (aigcResult.valid) return aigcResult;
+
     return { valid: false, reason: 'invalid' };
   }
 
@@ -445,6 +493,10 @@ const validateBearerAuth = async (req: Request): Promise<BearerAuthResult> => {
   }
 
   logger.warn('Bearer authentication failed: token did not match any key or OAuth user');
+  // AIGC fallback: check application-level api_key table
+  const aigcResult = await checkAigcFallback(req, token);
+  if (aigcResult.valid) return aigcResult;
+
   return { valid: false, reason: 'invalid' };
 };
 
